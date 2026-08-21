@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    Message contracts shared by all services. Deliberately dependency-free:
+    a contracts library that drags in EF Core or MassTransit would couple
+    every service to those choices.
+  -->
+</Project>

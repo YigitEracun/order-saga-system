@@ -1,0 +1,90 @@
+@startuml architecture
+' Render with: https://www.plantuml.com/plantuml  (or the PlantUML VS Code extension)
+title Order System - Saga Orchestration Architecture
+
+skinparam componentStyle rectangle
+skinparam shadowing false
+skinparam defaultFontName "Segoe UI"
+
+actor Client
+
+package "Order.API" {
+  [Orders Controller] as OrderCtrl
+  [Order Saga\n(MassTransitStateMachine)] as Saga
+  database "order_db\norders, order_items,\norder_saga_state,\noutbox/inbox" as OrderDb
+}
+
+package "Inventory.API" {
+  [Stock Consumers] as InvConsumers
+  database "inventory_db\nproducts,\nstock_reservations" as InvDb
+}
+
+package "Payment.API" {
+  [Payment Consumer] as PayConsumer
+  database "payment_db\npayments" as PayDb
+}
+
+package "Notification.API" {
+  [Notification Consumers] as NotifConsumers
+  note right of NotifConsumers
+    Stateless - no database.
+  end note
+}
+
+queue "RabbitMQ\n(MassTransit)" as Broker
+
+Client --> OrderCtrl : POST /api/orders
+Client --> OrderCtrl : GET /api/orders/{id}
+
+OrderCtrl --> OrderDb : save order + outbox row\n(one transaction)
+OrderDb --> Broker : outbox delivery\nOrderSubmitted
+
+Saga --> OrderDb : saga state (persisted)
+Broker --> Saga : OrderSubmitted, StockReserved,\nStockReservationFailed, PaymentCompleted,\nPaymentFailed, StockReleased
+
+Saga --> Broker : StockReservationRequested,\nPaymentRequested,\nStockReleaseRequested (compensation),\nOrderShipped, OrderFailed
+
+Broker --> InvConsumers : StockReservationRequested,\nStockReleaseRequested
+InvConsumers --> InvDb : reserve / release stock
+InvConsumers --> Broker : StockReserved,\nStockReservationFailed,\nStockReleased
+
+Broker --> PayConsumer : PaymentRequested
+PayConsumer --> PayDb : store payment result
+PayConsumer --> Broker : PaymentCompleted,\nPaymentFailed
+
+Broker --> NotifConsumers : OrderShipped, OrderFailed
+
+note bottom of Broker
+  No service ever calls another service directly.
+  Every arrow through the broker is asynchronous.
+end note
+
+@enduml
+
+@startuml saga-states
+title Order Saga - State Transitions
+
+[*] --> AwaitingStockReservation : OrderSubmitted\n/ publish StockReservationRequested
+
+AwaitingStockReservation --> AwaitingPayment : StockReserved\n/ publish PaymentRequested
+AwaitingStockReservation --> Failed : StockReservationFailed\n/ publish OrderFailed
+
+AwaitingPayment --> Completed : PaymentCompleted\n/ publish OrderShipped
+AwaitingPayment --> Compensating : PaymentFailed\n/ publish StockReleaseRequested
+
+Compensating --> Failed : StockReleased\n/ publish OrderFailed
+
+note right of AwaitingStockReservation
+  Nothing has changed yet,
+  so a failure here needs
+  no compensation.
+end note
+
+note right of Compensating
+  Stock was already reserved.
+  The compensating transaction
+  gives it back before the
+  order is reported as failed.
+end note
+
+@enduml

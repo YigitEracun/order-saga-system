@@ -1,0 +1,151 @@
+# One command brings up the whole system: docker compose up --build
+#
+# Startup order matters: the APIs run EF migrations on boot and connect to RabbitMQ
+# immediately, so they wait for both to report healthy before they start.
+
+services:
+  # ---------------------------------------------------------------------------
+  # Infrastructure
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:16-alpine
+    container_name: saga-postgres
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      # Runs once on an empty volume and creates the three service databases.
+      - ./docker/postgres/init-databases.sql:/docker-entrypoint-initdb.d/init-databases.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  rabbitmq:
+    # The -management tag includes the web UI, where you can watch the queues,
+    # the _error (dead letter) queues and the message rates during the demo.
+    image: rabbitmq:3.13-management-alpine
+    container_name: saga-rabbitmq
+    ports:
+      - "5672:5672"    # AMQP, used by the services
+      - "15672:15672"  # Management UI - http://localhost:15672 (guest / guest)
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+
+  seq:
+    # Optional but very useful: all four services log here, so you can filter one
+    # order across every service with  CorrelationId = '...'
+    image: datalust/seq:latest
+    container_name: saga-seq
+    environment:
+      ACCEPT_EULA: "Y"
+    ports:
+      - "8081:80"      # Seq UI - http://localhost:8081
+      - "5341:5341"    # Ingestion endpoint used by the services
+
+  # ---------------------------------------------------------------------------
+  # Services
+  # ---------------------------------------------------------------------------
+  order-api:
+    build:
+      context: .
+      dockerfile: src/Order.API/Dockerfile
+    container_name: saga-order-api
+    environment:
+      ConnectionStrings__OrderDatabase: "Host=postgres;Port=5432;Database=order_db;Username=postgres;Password=postgres"
+      ConnectionStrings__RabbitMq: "amqp://guest:guest@rabbitmq:5672"
+      Seq__ServerUrl: "http://seq:5341"
+    ports:
+      - "5001:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  inventory-api:
+    build:
+      context: .
+      dockerfile: src/Inventory.API/Dockerfile
+    container_name: saga-inventory-api
+    environment:
+      ConnectionStrings__InventoryDatabase: "Host=postgres;Port=5432;Database=inventory_db;Username=postgres;Password=postgres"
+      ConnectionStrings__RabbitMq: "amqp://guest:guest@rabbitmq:5672"
+      Seq__ServerUrl: "http://seq:5341"
+    ports:
+      - "5002:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  payment-api:
+    build:
+      context: .
+      dockerfile: src/Payment.API/Dockerfile
+    container_name: saga-payment-api
+    environment:
+      ConnectionStrings__PaymentDatabase: "Host=postgres;Port=5432;Database=payment_db;Username=postgres;Password=postgres"
+      ConnectionStrings__RabbitMq: "amqp://guest:guest@rabbitmq:5672"
+      Seq__ServerUrl: "http://seq:5341"
+      # Any order at or above this amount is always declined - this is the switch
+      # the "payment failure" demo scenario uses.
+      PaymentSimulation__DeclineAtOrAboveAmount: "5000"
+      PaymentSimulation__RandomFailuresEnabled: "false"
+    ports:
+      - "5003:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  notification-api:
+    build:
+      context: .
+      dockerfile: src/Notification.API/Dockerfile
+    container_name: saga-notification-api
+    environment:
+      ConnectionStrings__RabbitMq: "amqp://guest:guest@rabbitmq:5672"
+      Seq__ServerUrl: "http://seq:5341"
+    ports:
+      - "5004:8080"
+    # No database here: Notification is stateless by design.
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+volumes:
+  postgres-data:
